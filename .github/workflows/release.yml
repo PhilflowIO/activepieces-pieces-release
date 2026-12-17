@@ -110,7 +110,10 @@ jobs:
           PINNED=$(jq -er '.version' "$PIN")
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "❌ ERROR: $PIN fork_commit is not a full SHA"; exit 1; }
           [ "$PINNED" = "$VERSION" ] || { echo "❌ ERROR: $PIN pins version $PINNED, the tag asks for $VERSION"; exit 1; }
+          EXTENDS=$(jq -r 'if has("extends_upstream") then .extends_upstream else false end' "$PIN")
+          [[ "$EXTENDS" =~ ^(true|false)$ ]] || { echo "❌ ERROR: $PIN extends_upstream must be true or false"; exit 1; }
           echo "fork_commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "extends_upstream=$EXTENDS" >> "$GITHUB_OUTPUT"
           echo "✅ $FORK@$COMMIT"
 
       - name: Checkout the fork at the pinned commit
@@ -123,13 +126,18 @@ jobs:
           path: fork
 
       # Only code that went through review into raven may be published, and
-      # only a piece raven carries on top of upstream: an upstream piece is
-      # upstream's to publish.
+      # only a piece raven carries on top of upstream. An unchanged upstream
+      # piece is upstream's to publish. An upstream piece raven has changed
+      # (ADR-app-0097 F4: a piece is republished once we change it) is ours
+      # only when its pin says so (`extends_upstream: true`) AND raven's copy
+      # differs from upstream's at the fork's main; the flag on a piece of
+      # our own is refused, so it can never be set by habit.
       - name: Check the pin is on raven and the piece is ours
         working-directory: fork
         env:
           SLUG: ${{ steps.tag.outputs.slug }}
           COMMIT: ${{ steps.pin.outputs.fork_commit }}
+          EXTENDS_UPSTREAM: ${{ steps.pin.outputs.extends_upstream }}
         run: |
           DIR="packages/pieces/community/$SLUG"
           git fetch --quiet origin raven main
@@ -139,7 +147,19 @@ jobs:
           fi
           [ -f "$DIR/package.json" ] || { echo "❌ ERROR: no piece at $DIR in $COMMIT"; exit 1; }
           if git cat-file -e "origin/main:$DIR/package.json" 2>/dev/null; then
-            echo "❌ ERROR: $DIR exists on the fork's main, so it is an upstream piece"
+            if [ "$EXTENDS_UPSTREAM" != "true" ]; then
+              echo "❌ ERROR: $DIR exists on the fork's main, so it is an upstream piece (pin it with extends_upstream: true only if raven changes it)"
+              exit 1
+            fi
+            if git diff --quiet "origin/main" "$COMMIT" -- "$DIR/src"; then
+              echo "❌ ERROR: $DIR/src at $COMMIT is upstream's unchanged; an unchanged upstream piece is not republished"
+              exit 1
+            fi
+            echo "✅ $COMMIT is on raven and $DIR is upstream's piece with raven's changes"
+            exit 0
+          fi
+          if [ "$EXTENDS_UPSTREAM" = "true" ]; then
+            echo "❌ ERROR: $DIR is not on the fork's main; extends_upstream is only for an upstream piece"
             exit 1
           fi
           echo "✅ $COMMIT is on raven and $DIR is ours"
